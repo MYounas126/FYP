@@ -115,16 +115,26 @@ def predict_attack(traffic_data: dict) -> dict:
             "is_attack": category != "none"
         }
 
+    # Live flows from network_capture use Zeek names (orig_pkts, orig_bytes, ...).
+    # The demo data and /ml/predict use packets_sent, bytes_sent, ... Read either.
+    def pick(zeek_key: str, api_key: str):
+        if zeek_key in traffic_data:
+            return traffic_data[zeek_key]
+        return traffic_data.get(api_key, 0)
+
+    orig_bytes = pick("orig_bytes", "bytes_sent")
+    resp_bytes = pick("resp_bytes", "bytes_received")
+
     # Extract features in order expected by model
     features = np.array([[
-        traffic_data.get("packets_sent", 0),      # orig_pkts
-        traffic_data.get("packets_received", 0),  # resp_pkts
-        traffic_data.get("bytes_sent", 0),        # orig_bytes
-        traffic_data.get("bytes_received", 0),    # resp_bytes
-        traffic_data.get("bytes_sent", 0) + 40,   # orig_ip_bytes (approx)
-        traffic_data.get("bytes_received", 0) + 40,  # resp_ip_bytes
+        pick("orig_pkts", "packets_sent"),        # orig_pkts
+        pick("resp_pkts", "packets_received"),    # resp_pkts
+        orig_bytes,                               # orig_bytes
+        resp_bytes,                               # resp_bytes
+        traffic_data.get("orig_ip_bytes", orig_bytes + 40),  # orig_ip_bytes (approx if missing)
+        traffic_data.get("resp_ip_bytes", resp_bytes + 40),  # resp_ip_bytes (approx if missing)
         traffic_data.get("duration", 0.1),        # duration
-        0,                                         # missed_bytes
+        traffic_data.get("missed_bytes", 0),      # missed_bytes
         traffic_data.get("dst_port", 80),         # dest_port
         traffic_data.get("src_port", 50000),      # src_port
     ]])
