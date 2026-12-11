@@ -1,187 +1,150 @@
-# Final Year Project
+# SentinelFlow
 
-**ML-Powered Network Intrusion Detection System (NIDS)**
+Machine-learning network intrusion detection. Final year project, BS Cyber Security, GIK Institute, 2022-2026.
 
-[![Python 3.12](https://img.shields.io/badge/Python-3.12-blue.svg)](https://www.python.org/downloads/)
-[![React 18](https://img.shields.io/badge/React-18-blue.svg)](https://reactjs.org/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.109-009688.svg)](https://fastapi.tiangolo.com/)
-[![Docker](https://img.shields.io/badge/Docker-Enabled-2496ED.svg)](https://www.docker.com/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+SentinelFlow sniffs traffic on a network interface and groups the packets into flows. An XGBoost model trained on MITRE ATT&CK-labelled Zeek logs scores each flow. Alerts show up on a React dashboard over a WebSocket.
 
-SentinelFlow is a state-of-the-art, real-time Network Intrusion Detection System (NIDS) that leverages advanced machine learning algorithms to detect and classify network anomalies. Built for enterprise-grade security, it integrates seamlessly with the **MITRE ATT&CK** framework to provide actionable threat intelligence.
+## What it detects
 
-![Dashboard Preview]
+The classifier has 8 output classes: 7 MITRE ATT&CK tactics, plus `none` for benign traffic.
 
----
+| Tactic | Technique shown on the alert | Severity |
+|---|---|---|
+| Credential Access | T1110 Brute Force | critical |
+| Defense Evasion | T1070 Indicator Removal | high |
+| Exfiltration | T1048 Exfiltration Over Alternative Protocol | critical |
+| Initial Access | T1190 Exploit Public-Facing Application | critical |
+| Persistence | T1078 Valid Accounts | high |
+| Privilege Escalation | T1068 Exploitation for Privilege Escalation | critical |
+| Reconnaissance | T1595 Active Scanning | medium |
 
-## Key Features
+The model predicts the tactic. The technique and severity are a fixed lookup per tactic. An alert is raised when the predicted class is not `none` and the model's confidence is above 0.5.
 
-- **Advanced ML Detection**: Utilizes **XGBoost** for attack classification and **Isolation Forest** for zero-day anomaly detection.
-- **Real-Time Monitoring**: Captures and analyzes network packets in sub-millisecond timeframes using **Scapy** and **WebSockets**.
-- **Interactive Dashboard**: A modern, dark-mode React UI for visualizing traffic flows, attack timelines, and threat distribution.
-- **MITRE ATT&CK Integration**: Automatically maps detected threats to specific Tactics and Techniques (e.g., *T1595 - Active Scanning*).
-- **Smart Alerts**: Configurable email notifications for critical threats.
-- **Role-Based Access Control**: Secure authentication system with Admin and Observer roles.
-- **Historical Analysis**: Time-series analysis of network traffic using **TimescaleDB**.
-- **Dockerized Deployment**: Fully containerized architecture for easy deployment.
+## Models
 
----
+`ml/train.py` trains two models and saves them to `ml/models/`.
 
-### High-Level Architecture
+**XGBoost classifier** (used for live detection)
+- Data: [UWF-ZeekData24](https://datasets.uwf.edu/), Zeek connection logs labelled with MITRE ATT&CK tactics.
+- Features (10): `orig_pkts`, `resp_pkts`, `orig_bytes`, `resp_bytes`, `orig_ip_bytes`, `resp_ip_bytes`, `duration`, `missed_bytes`, destination port, source port.
+- Classes with fewer than 100 rows are dropped. Stratified 80/20 split, with 5-fold cross-validation on the training part.
+- 100 trees, depth 6, learning rate 0.1.
+- Trained on 1.9 million flows; 98.8% accuracy on held-out flows.
 
+**Isolation Forest** (trained, not yet in the live path)
+- Data: [CESNET-TimeSeries24](https://zenodo.org/records/13382427), hourly traffic statistics per IP address.
+- Features (15): flow, packet and byte counts, distinct destination IPs, ports and ASNs, TCP/UDP and direction ratios, average duration and TTL.
+- Uses the full dataset if present, sampled to 20,000 IPs to fit in 32 GB of RAM; otherwise the 1,000-IP sample.
+- Contamination set to 0.1.
 
-### Technology Stack
+## How live monitoring works
 
-| Component | Technology | Description |
-|-----------|------------|-------------|
-| **Backend** | Python 3.12, FastAPI | High-performance async API and WebSocket server. |
-| **Frontend** | React 18, TypeScript, Vite | Responsive SPA with real-time data visualization. |
-| **Database** | TimescaleDB (PostgreSQL) | Optimized time-series database for traffic logs. |
-| **Caching** | Redis | Message broker for WebSockets and caching layer. |
-| **ML Core** | Scikit-learn, XGBoost | Models for anomaly detection and classification. |
-| **Network** | Scapy, Libpcap | Low-level packet capture and parsing. |
-| **Container** | Docker, Docker Compose | Orchestration of services. |
+1. Scapy captures packets on the interface you pick. This needs root.
+2. Packets are grouped into flows by source and destination IP, ports and protocol, with separate packet and byte counts for each direction. A flow closes after 30 seconds without traffic.
+3. A flow is scored once it has 5 packets and again as more packets arrive.
+4. Scored flows and alerts are pushed to the dashboard over `/api/v1/ws/monitor`.
 
----
+## Two backends
 
-##  Machine Learning Pipeline
+The backend has two entry points, and they do different things.
 
-Our detection engine is trained on **1.9 million** network flows, achieving **98.8% accuracy** in validation.
+| | `app.main_dev` (local) | `app.main` (Docker) |
+|---|---|---|
+| Live capture and the Network Monitoring panel | Yes | No |
+| Storage | In memory, seeded with 50 demo flows | PostgreSQL (TimescaleDB image) and Redis |
+| Login | Fixed demo account `admin` / `admin123` | Registered users, JWT, admin and observer roles |
+| Models | XGBoost on live flows | Loaded at start-up, not connected to capture |
 
-### Models
-1.  **Isolation Forest**: Unsupervised learning model to detect unknown anomalies (Zero-day attacks).
-2.  **XGBoost Classifier**: Supervised learning model to classify attacks into 8 categories.
+Use `main_dev` to see detection on real traffic. Don't expose it on a shared network with the demo login.
 
-### Supported Attack Categories
-- **Credential Access** (e.g., Brute Force)
-- **Defense Evasion**
-- **Exfiltration**
-- **Initial Access**
-- **Persistence**
-- **Privilege Escalation**
-- **Reconnaissance** (e.g., Port Scanning)
+## Run it locally with live capture
 
-### Datasets Used
-- **CESNET-TimeSeries24**: For robust anomaly baseline training. [Link](https://zenodo.org/records/13382427)
-- **UWF-ZeekData22**: For comprehensive attack signature training. [Link](https://datasets.uwf.edu/)
+Needs Linux, Python 3.12 and Node.js 20.
 
----
+Backend, started from `backend/` so it finds `../ml/models`:
 
-##  Getting Started
-
-### Prerequisites
-- **Docker** & **Docker Compose**
-- **Node.js 18+** (for local frontend dev)
-- **Python 3.12+** (for local backend dev)
-- **Linux Environment** (Recommended for packet capture)
-
-###  Installation (Docker - Recommended)
-
-1.  **Clone the Repository**
-    ```bash
-    git clone https://github.com/Startdust41/SentinelFlow.git
-    cd SentinelFlow
-    ```
-
-2.  **Configure Environment**
-    Copy the example configuration:
-    ```bash
-    cp .env.example .env
-    ```
-    *Edit `.env` to set your `CAPTURE_INTERFACE` (e.g., `eth0` or `wlo1`).*
-
-3.  **Start Services**
-    ```bash
-    docker-compose up -d --build
-    ```
-
-4.  **Access the Application**
-    - **Frontend**: http://localhost:3000
-    - **API Docs**: http://localhost:8000/docs
-    - **DB Admin**: http://localhost:5050 (pgAdmin)
-
-
----
-
-##  Local Development Setup
-
-If you prefer running services locally for development:
-
-**1. Backend**
 ```bash
 cd backend
 python -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
-
-# Run with sudo for packet capture capability
-sudo python -m uvicorn app.main_dev:app --host 0.0.0.0 --port 8000
+sudo venv/bin/python -m uvicorn app.main_dev:app --host 0.0.0.0 --port 8000
 ```
 
-**2. Frontend**
+If it prints `ML models not found, using demo mode`, it could not find the models and every prediction is random.
+
+Frontend, in a second terminal:
+
 ```bash
 cd frontend
 npm install
-export NVM_DIR="$HOME/.nvm" && . "$NVM_DIR/nvm.sh" && nvm use 20
 npm run dev
 ```
 
-**3. ML Training**
+Open http://localhost:3000, log in as `admin` / `admin123`, open the Network Monitoring panel on the dashboard, pick an interface and click Start Monitoring.
+
+To generate scan traffic, run a SYN scan against a host you own or are allowed to test:
+
+```bash
+sudo nmap -sS -T4 <target-ip>
+```
+
+## Run it with Docker
+
+```bash
+docker compose up -d --build
+```
+
+- Frontend: http://localhost:3000
+- API docs: http://localhost:8000/docs
+- PostgreSQL on 5432, Redis on 6379
+
+No `.env` file is needed; `docker-compose.yml` has defaults. Set `POSTGRES_PASSWORD` and `SECRET_KEY` before running it anywhere but your own machine. The Docker backend has no capture service, so the Network Monitoring panel does not work in this mode.
+
+## Train the models
+
+Download the datasets into `ml/data/raw/`:
+
+```
+ml/data/raw/cesnet-timeseries24/ip_addresses_sample/agg_1_hour/*.csv
+ml/data/raw/uwf-zeekdata24/parquet/*.parquet
+```
+
+For the full CESNET set use `ip_addresses_full/agg_1_hour/` instead. UWF CSV files placed directly in `uwf-zeekdata24/` also work.
+
 ```bash
 cd ml
+pip install pandas numpy scikit-learn xgboost joblib pyarrow
 python train.py
-
 ```
 
-##  Usage Guide
+`train.py` only needs the packages above. `ml/requirements.txt` also lists packages for experiments the script does not use. The script keeps its settings in the code; it does not read `configs/training_config.yaml`.
 
-### 1. Dashboard Overview
-Upon logging in, you are greeted with the comprehensive dashboard showing active monitoring status, traffic statistics, and recent alerts.
+## Repository layout
 
-### 2. Monitoring Network
-- Go to the **Network Monitoring** panel.
-- Select your interface (e.g., `wlo1`).
-- Click **Start Monitoring**.
-- Watch as traffic flows and alerts populate in real-time.
-
-### 3. Simulating Attacks
-To test the detection capabilities, you can simulate a reconnaissance attack using `nmap`:
-
-```bash
-# Run a SYN scan (Replace target IP with your local IP)
-sudo nmap -sS -T4 192.168.1.X
+```
+backend/    FastAPI server: app/main.py (Docker), app/main_dev.py (local, live capture),
+            app/services/network_capture.py (Scapy flow builder)
+frontend/   React 18, TypeScript, Vite, Tailwind, Recharts
+ml/         train.py, saved models in ml/models/
+docker/     database init script
 ```
 
-*You should see a **"Reconnaissance"** alert appear on the dashboard instantly.*
+## Known limitations
 
----
+- Live capture runs only in `main_dev`. The Docker backend has no capture service, and capturing inside a container would also need host networking and the `NET_RAW` capability.
+- The Isolation Forest is trained and saved but not used on live traffic yet.
+- `backend/app/services/email_service.py` can send alert emails, but nothing calls it yet.
+- The MITRE technique on each alert is a fixed lookup per tactic, not a prediction.
 
-##  Contributing
+## Team
 
-Contributions are welcome! Please follow these steps:
-1.  Fork the repository.
-2.  Create a feature branch (`git checkout -b feature/AmazingFeature`).
-3.  Commit your changes (`git commit -m 'Add some AmazingFeature'`).
-4.  Push to the branch (`git push origin feature/AmazingFeature`).
-5.  Open a Pull Request.
+- Muhammad Younas
+- Muhammad Umar Maqsood
+- Shamina Durrani
 
----
+Supervisor: Dr. Muhammad Zain Siddiqi
 
-##  License
+Co-supervisors: Dr. Khurram Jadoon, Madam Beenish
 
-Distributed under the MIT License. See `LICENSE` for more information.
-
----
-
-##  Team
-
-- **Muhammad Younas**
-- **Muhammad Umar Maqsood** 
-- **Shamina Durrani** 
-
-
-**Supervisor**: Dr. Muhammad Zain Siddiqi  
-**Co Supervisor**: Dr. Khurram Jadoon  
-Madam Beenish  
-
-**Institution**: GIK Institute of Engineering Sciences and Technology
+GIK Institute of Engineering Sciences and Technology, Topi, Pakistan
