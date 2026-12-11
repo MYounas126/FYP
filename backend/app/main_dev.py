@@ -645,6 +645,10 @@ async def start_monitoring(config: MonitoringConfig):
     """Start real-time network monitoring."""
     global demo_alerts, demo_traffic
 
+    # on_flow_update runs in the capture thread, which has no event loop, so
+    # asyncio.create_task() fails there. Send broadcasts to the server's loop.
+    loop = asyncio.get_running_loop()
+
     def on_flow_update(flow: NetworkFlow):
         """Callback when flow is updated - run ML prediction."""
         flow_dict = flow.to_dict()
@@ -684,10 +688,10 @@ async def start_monitoring(config: MonitoringConfig):
             demo_alerts.insert(0, alert)
 
             # Broadcast alert to WebSocket clients
-            asyncio.create_task(broadcast_alert(alert))
+            asyncio.run_coroutine_threadsafe(broadcast_alert(alert), loop)
 
         # Broadcast flow to WebSocket clients
-        asyncio.create_task(broadcast_flow(flow_dict))
+        asyncio.run_coroutine_threadsafe(broadcast_flow(flow_dict), loop)
 
     result = capture_service.start_capture(
         interface=config.interface,
