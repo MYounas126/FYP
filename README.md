@@ -41,7 +41,7 @@ The model predicts the tactic. The technique and severity are a fixed lookup per
 
 1. Scapy captures packets on the interface you pick. This needs root.
 2. Packets are grouped into flows by source and destination IP, ports and protocol, with separate packet and byte counts for each direction. A flow closes after 30 seconds without traffic.
-3. A flow is scored once it has 5 packets and again as more packets arrive.
+3. A flow is scored when it reaches 5 packets, again every 50 packets, and once more after 5 seconds without traffic or when the capture stops.
 4. Scored flows and alerts are pushed to the dashboard over `/api/v1/ws/monitor`.
 
 ## Two backends
@@ -133,6 +133,10 @@ docker/     database init script
 ## Known limitations
 
 - Live capture runs only in `main_dev`. The Docker backend has no capture service, and capturing inside a container would also need host networking and the `NET_RAW` capability.
+- Live capture drops packets under load. Scapy parses every packet in Python and restarts its capture every second. In a test between two containers on a Docker network, it recorded all 15 small page loads and all three 50 MB downloads, but only 120 of the 1,000 ports in an nmap SYN scan.
+- In the same test the model labelled all three 50 MB HTTP downloads (on port 8081) as Credential Access. Large file transfers can raise false alerts.
+- Of the 120 scan flows it did capture, the model labelled 99 as Reconnaissance and 21 as `none`.
+- One flow can raise several alerts. Each time a flow is scored above the threshold, it adds a new alert and a new row to the traffic list.
 - The Isolation Forest is trained and saved but not used on live traffic yet.
 - `backend/app/services/email_service.py` can send alert emails, but nothing calls it yet.
 - The MITRE technique on each alert is a fixed lookup per tactic, not a prediction.
