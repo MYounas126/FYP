@@ -70,6 +70,11 @@ class NetworkFlow:
     resp_bytes: int = 0
     orig_ip_bytes: int = 0
     resp_ip_bytes: int = 0
+    scored_pkts: int = 0  # packet count the last time this flow was scored
+
+    @property
+    def total_pkts(self) -> int:
+        return self.orig_pkts + self.resp_pkts
 
     @property
     def duration(self) -> float:
@@ -134,6 +139,11 @@ class NetworkCaptureService:
         self.on_alert_callback: Optional[Callable] = None
         self._stop_event = threading.Event()
         self._flow_timeout = 30  # seconds before flow is considered complete
+        # When to score a flow: at 5 packets, then every 50 packets, and once more
+        # after it has been idle for 5 seconds or when the capture stops.
+        self._first_score_pkts = 5
+        self._rescore_every_pkts = 50
+        self._score_when_idle_secs = 5
 
     def get_available_interfaces(self) -> List[Dict[str, str]]:
         """Get list of available network interfaces."""
@@ -254,12 +264,31 @@ class NetworkCaptureService:
             flow.resp_bytes += payload_len
             flow.resp_ip_bytes += ip_len
 
-        # Trigger callback for real-time updates (every 10 packets or significant flows)
-        if self.on_flow_callback and (self.packets_captured % 10 == 0 or flow.orig_pkts + flow.resp_pkts >= 5):
-            try:
-                self.on_flow_callback(flow)
-            except Exception as e:
-                print(f"Flow callback error: {e}")
+        # Scoring runs the model in this thread. Doing it on every packet of a
+        # large flow made the capture fall behind and drop most packets.
+        total = flow.total_pkts
+        if total == self._first_score_pkts or (
+            total > self._first_score_pkts and total % self._rescore_every_pkts == 0
+        ):
+            self._score(flow)
+
+    def _score(self, flow: NetworkFlow):
+        """Send a flow to the callback, which runs the model on it."""
+        flow.scored_pkts = flow.total_pkts
+        if not self.on_flow_callback:
+            return
+        try:
+            self.on_flow_callback(flow)
+        except Exception as e:
+            print(f"Flow callback error: {e}")
+
+    def _score_idle_flows(self, idle_secs: float):
+        """Score flows that got packets since their last score and have been idle
+        for idle_secs. Short flows, such as one scan probe, are scored here."""
+        now = time.time()
+        for flow in list(self.flows.values()):
+            if flow.total_pkts != flow.scored_pkts and now - flow.last_time >= idle_secs:
+                self._score(flow)
 
     def _capture_loop(self):
         """Main packet capture loop running in separate thread."""
@@ -304,9 +333,13 @@ class NetworkCaptureService:
                         print(f"Capture error: {e}")
                     break
 
+                self._score_idle_flows(self._score_when_idle_secs)
+
         except Exception as e:
             print(f"Capture loop error: {e}")
         finally:
+            # Give every flow a final score with its last packet counts
+            self._score_idle_flows(0)
             self.is_capturing = False
             print(f"Capture stopped. Total packets: {self.packets_captured}, Flows: {len(self.flows)}")
 
@@ -424,7 +457,8 @@ class NetworkCaptureService:
         self._stop_event.set()
 
         if self.capture_thread:
-            self.capture_thread.join(timeout=3)
+            # The thread gives the remaining flows their final score before it exits
+            self.capture_thread.join(timeout=10)
 
         self.is_capturing = False
 
